@@ -114,12 +114,14 @@ class LocalStorage:
 
 
 def _request(method: str, url: str, key: str, body: bytes | None = None,
-             content_type: str | None = None) -> bytes:
+             content_type: str | None = None, upsert: bool = False) -> bytes:
     req = urllib.request.Request(url, data=body, method=method)
     req.add_header("Authorization", f"Bearer {key}")
     req.add_header("apikey", key)
     if content_type:
         req.add_header("Content-Type", content_type)
+    if upsert:
+        req.add_header("x-upsert", "true")
     try:
         with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as r:
             return r.read()
@@ -174,20 +176,40 @@ class SupabaseStorage:
         except StorageError:
             return False
 
+    def list_prefix(self, key_prefix: str, limit: int = 200) -> list[str]:
+        """Full object paths under a prefix. Storage has no folders, only names."""
+        prefix = key_prefix.rstrip("/") + "/"
+        body = json.dumps({"prefix": prefix, "limit": limit}).encode()
+        raw = _request("POST", f"{self.base}/storage/v1/object/list/{self.bucket}",
+                       self.key, body, "application/json")
+        return [prefix + e["name"] for e in json.loads(raw or b"[]") if e.get("name")]
+
     def delete_prefix(self, key_prefix: str) -> None:
-        body = json.dumps({"prefixes": [key_prefix]}).encode()
+        """Delete everything under a prefix.
+
+        The delete endpoint takes exact object paths -- handing it a directory
+        prefix silently removes nothing, so the objects have to be listed first.
+        """
         try:
+            paths = self.list_prefix(key_prefix)
+            if not paths:
+                return
             _request("DELETE", f"{self.base}/storage/v1/object/{self.bucket}",
-                     self.key, body, "application/json")
+                     self.key, json.dumps({"prefixes": paths}).encode(), "application/json")
         except StorageError:
             pass  # a failed cleanup must never fail the request that triggered it
 
     def signed_put(self, key: str, content_type: str, seconds: int = 900) -> dict:
-        """A URL the browser can PUT the PDF to, without it passing through us."""
+        """A URL the browser can PUT the PDF to, without it passing through us.
+
+        x-upsert matters: without it Supabase answers 409 Duplicate whenever the
+        path already holds an object, so a retried upload on the same token — or
+        any re-analysis of one — would fail rather than replace.
+        """
         raw = _request(
             "POST",
             f"{self.base}/storage/v1/object/upload/sign/{self.bucket}/{urllib.parse.quote(key)}",
-            self.key, b"{}", "application/json",
+            self.key, b"{}", "application/json", upsert=True,
         )
         signed = json.loads(raw or b"{}").get("url", "")
         if not signed:
