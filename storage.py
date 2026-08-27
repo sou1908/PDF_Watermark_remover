@@ -38,6 +38,20 @@ SESSION_TTL = 6 * 3600
 _HTTP_TIMEOUT = 30
 
 
+def _when(entry: dict) -> float:
+    """Epoch seconds for a listed object, from whichever timestamp it carries."""
+    from datetime import datetime
+    for field in ("updated_at", "created_at", "last_accessed_at"):
+        raw = entry.get(field) or (entry.get("metadata") or {}).get(field)
+        if not raw:
+            continue
+        try:
+            return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+    return 0.0
+
+
 class StorageError(RuntimeError):
     """Storage refused or could not be reached. Always carries what was tried."""
 
@@ -176,13 +190,46 @@ class SupabaseStorage:
         except StorageError:
             return False
 
-    def list_prefix(self, key_prefix: str, limit: int = 200) -> list[str]:
-        """Full object paths under a prefix. Storage has no folders, only names."""
+    def _entries(self, key_prefix: str, limit: int = 200) -> list[dict]:
+        """Raw listing under a prefix, timestamps included."""
         prefix = key_prefix.rstrip("/") + "/"
         body = json.dumps({"prefix": prefix, "limit": limit}).encode()
         raw = _request("POST", f"{self.base}/storage/v1/object/list/{self.bucket}",
                        self.key, body, "application/json")
-        return [prefix + e["name"] for e in json.loads(raw or b"[]") if e.get("name")]
+        return [e for e in json.loads(raw or b"[]") if e.get("name")]
+
+    def list_prefix(self, key_prefix: str, limit: int = 200) -> list[str]:
+        """Full object paths under a prefix. Storage has no folders, only names."""
+        prefix = key_prefix.rstrip("/") + "/"
+        return [prefix + e["name"] for e in self._entries(key_prefix, limit)]
+
+    def sweep(self, ttl: int = SESSION_TTL, budget: int = 40) -> int:
+        """Delete sessions whose newest object is older than ttl.
+
+        There is no scheduler on a serverless host and no lifecycle rule to lean
+        on, so expiry happens on the way in: each new upload clears out what has
+        aged past its welcome. `budget` caps how many sessions one request will
+        examine, so a bucket with a long backlog drains over several uploads
+        instead of making one of them slow.
+        """
+        cutoff = time.time() - ttl
+        removed = 0
+        try:
+            sessions = self._entries(PREFIX, limit=budget)
+        except StorageError:
+            return 0
+        for entry in sessions:
+            token = entry["name"]
+            try:
+                objects = self._entries(f"{PREFIX}/{token}")
+                newest = max((_when(o) for o in objects), default=0.0)
+                # a session mid-upload has no objects yet; leave it alone
+                if objects and newest and newest < cutoff:
+                    self.delete_prefix(f"{PREFIX}/{token}")
+                    removed += 1
+            except StorageError:
+                continue  # one unreadable session must not stop the rest
+        return removed
 
     def delete_prefix(self, key_prefix: str) -> None:
         """Delete everything under a prefix.

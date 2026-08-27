@@ -73,6 +73,13 @@ silently loses the session.
 
 Bundle is ~220 MB against the 500 MB Python limit; expect a few seconds of cold start.
 
+**Retention.** A session keeps three objects in the bucket — the PDF, the cleaned result and the
+findings — under `excise/{token}/`. They expire six hours after their last write. There is no
+scheduler on a serverless host, so expiry happens on the way in: each new upload clears out what
+has aged past its welcome, examining at most 40 sessions per request so a backlog drains over
+several uploads rather than making one of them slow. Change the window with `SESSION_TTL` in
+`storage.py`.
+
 ---
 
 *Everything below is the detailed reference: how detection works, every flag, and the limits

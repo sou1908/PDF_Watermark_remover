@@ -92,8 +92,17 @@ _PDF_CACHE: dict[str, Path] = {}
 
 
 def _sweep() -> None:
-    if isinstance(STORAGE, store.LocalStorage):
+    """Expire old sessions. Runs on the way in, since nothing else can.
+
+    A serverless host gives no scheduler and no background thread -- a function
+    is frozen the moment it answers -- so the only reliable moment to clear out
+    old sessions is while handling a new one. Bounded, and failure here never
+    fails the upload that triggered it.
+    """
+    try:
         STORAGE.sweep(SESSION_TTL)
+    except Exception:
+        pass
 
 
 def _local_pdf(token: str) -> Path:
