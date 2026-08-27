@@ -64,7 +64,7 @@ class Storage(Protocol):
     def exists(self, key: str) -> bool: ...
     def delete_prefix(self, key_prefix: str) -> None: ...
     def signed_put(self, key: str, content_type: str, seconds: int) -> dict: ...
-    def signed_get(self, key: str, seconds: int) -> str: ...
+    def signed_get(self, key: str, seconds: int, download_as: str = "") -> str: ...
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +107,7 @@ class LocalStorage:
         # nothing to sign on a local disk: the browser posts to the app as before
         return {"method": "local", "url": None, "key": key}
 
-    def signed_get(self, key: str, seconds: int = 900) -> str:
+    def signed_get(self, key: str, seconds: int = 900, download_as: str = "") -> str:
         return ""  # the app streams the file itself in local mode
 
     def sweep(self, ttl: int = SESSION_TTL) -> None:
@@ -263,7 +263,15 @@ class SupabaseStorage:
             raise StorageError(f"no signed upload URL came back for {key}")
         return {"method": "PUT", "url": f"{self.base}/storage/v1{signed}", "key": key}
 
-    def signed_get(self, key: str, seconds: int = 900) -> str:
+    def signed_get(self, key: str, seconds: int = 900, download_as: str = "") -> str:
+        """A short-lived read URL.
+
+        `download_as` appends Supabase's `download` parameter, which makes it
+        answer with `Content-Disposition: attachment`. Without it the browser is
+        handed a PDF with no disposition and renders it in its own viewer instead
+        of saving it -- and the HTML `download` attribute cannot fix that, since
+        it is ignored on cross-origin links.
+        """
         raw = _request(
             "POST",
             f"{self.base}/storage/v1/object/sign/{self.bucket}/{urllib.parse.quote(key)}",
@@ -272,7 +280,11 @@ class SupabaseStorage:
         signed = json.loads(raw or b"{}").get("signedURL", "")
         if not signed:
             raise StorageError(f"no signed download URL came back for {key}")
-        return f"{self.base}/storage/v1{signed}"
+        url = f"{self.base}/storage/v1{signed}"
+        if download_as:
+            sep = "&" if "?" in url else "?"
+            url += f"{sep}download={urllib.parse.quote(download_as)}"
+        return url
 
 
 # ---------------------------------------------------------------------------

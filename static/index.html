@@ -1766,9 +1766,24 @@ $('#selodd').onclick    = () => {
 /* ==========================================================================
    Cut
    ========================================================================== */
+/* The server answers this with Content-Disposition: attachment — hosted, by
+   handing Supabase a `download` parameter. Without that the browser is given a
+   PDF it knows how to render and shows it in its own viewer instead of saving
+   it. The `download` attribute below cannot rescue that on its own: browsers
+   ignore it on cross-origin links, which the redirect target is. */
+function saveFile(url, filename){
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename || '';
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 async function doCut(){
   // already cut and nothing has changed since: this press means "give me the file"
-  if(S.ready){ location.href = S.ready.download; return; }
+  if(S.ready){ saveFile(S.ready.download, S.ready.filename); return; }
   if(S.busy) return;
   S.busy = true;
   const btn = $('#go'), top = $('#topgo');

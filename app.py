@@ -1097,7 +1097,7 @@ def api_download(token: str):
     # send the browser to storage instead of trying to carry the bytes ourselves.
     if STORAGE.kind != "local":
         try:
-            return RedirectResponse(STORAGE.signed_get(key, 900), status_code=307)
+            return RedirectResponse(STORAGE.signed_get(key, 900, download_as=name), status_code=307)
         except store.StorageError as exc:
             raise HTTPException(502, f"Could not sign the download: {exc}") from exc
 
