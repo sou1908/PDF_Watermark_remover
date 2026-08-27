@@ -1,0 +1,22 @@
+# Sample PDFs and anything the tool produces. The README documents the
+# validation run in full; the files themselves would sit in git history for good.
+*.pdf
+cleaned/
+before_after.png
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# env
+.env
+.env.*
+!.env.example
+
+# os / editor
+.DS_Store
+.vscode/
+.idea/
+.vercel/
