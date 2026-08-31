@@ -528,13 +528,17 @@ an error worth printing.
 | Pages sharing part of a content stream | Rewriting one would blank a stream another page still needs | Those pages are skipped and counted as `skipped_shared`, never silently corrupted |
 | Linearised or signed PDF | Rewriting content streams invalidates the signature | Expected — a signed file cannot be edited and stay valid |
 
-**Near-identical copies are folded into one candidate.** Some producers emit a fresh copy of the
-same overlay on every page — Chrome's print-to-PDF does — and the copies differ by a handful of bytes
-out of a megabyte. Byte-identical matching then sees 23 unrelated objects where a reader sees one
-watermark repeated 23 times, and removing the one you picked cleans a single page. Objects are merged
-when they are the same kind, at the same size on the page, with stream lengths within 2% of each
-other. That last test is what keeps two genuinely different full-page overlays apart: same kind and
-same box is common, landing within 2% on length as well is not.
+**Copies are grouped by what they draw, not by their bytes.** Some producers regenerate the mark on
+every page rather than referencing one object, and Chrome's print-to-PDF is the worst case: the
+watermark arrives as a chain — wrapper → form → tiling pattern → tile — and every level carries
+freshly jittered floats and page-local resource names, so no two pages agree on a single byte.
+Hashing streams then finds 80 unrelated objects where a reader sees one watermark repeated 80 times,
+and removing the one you picked cleans one page.
+
+Objects are therefore grouped on their *operator sequence* — the shape of the drawing, with the
+numbers and names stripped out. A thin wrapper (a little graphics state and one `Do`) has a skeleton
+generic enough that unrelated wrappers would collide, so its children are folded in and its identity
+comes from what it actually puts on the page.
 
 **Objects are matched by identity, not by name.** A resource name like `/Fm0` is
 page-local: in the validation file it resolves to 814 different objects and

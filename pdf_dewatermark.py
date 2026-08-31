@@ -436,6 +436,68 @@ def object_shape(doc: fitz.Document, xref: int, cache: dict | None = None) -> tu
     return shape
 
 
+def _child_xobjects(doc: fitz.Document, xref: int) -> list[int]:
+    """xrefs of the XObjects this one draws, via its own /Resources."""
+    out: list[int] = []
+    stream = b""
+    try:
+        stream = doc.xref_stream(xref) or b""
+    except Exception:
+        return out
+    for m in re.finditer(rb"/([A-Za-z0-9_.#-]+)\s+Do", stream):
+        try:
+            v = doc.xref_get_key(xref, f"Resources/XObject/{m.group(1).decode()}")
+            if v and v[0] == "xref":
+                out.append(int(v[1].split()[0]))
+        except Exception:
+            continue
+    return out
+
+
+def structure_fingerprint(doc: fitz.Document, xref: int,
+                          cache: dict | None = None, depth: int = 0) -> str:
+    """What an object *draws*, ignoring the numbers it draws it with.
+
+    Exact stream hashing cannot group a mark that a producer regenerates per
+    page. Chrome is the worst case: the watermark arrives as a chain of
+    wrapper -> form -> tiling pattern -> tile, and every level carries freshly
+    jittered floats and page-local resource names, so no two pages agree on a
+    single byte. What does agree is the sequence of operators, so that is what
+    is hashed -- the shape of the drawing, not its coordinates.
+
+    A thin wrapper (a little graphics state and one Do) has a skeleton so
+    generic that unrelated wrappers would collide, so its children are folded in
+    and the identity comes from what it actually puts on the page.
+    """
+    if cache is not None and (xref, depth) in cache:
+        return cache[(xref, depth)]
+
+    def key(name: str) -> str:
+        try:
+            v = doc.xref_get_key(xref, name)
+            return str(v[1]) if v and v[0] != "null" else ""
+        except Exception:
+            return ""
+
+    if key("Subtype").lstrip("/").lower() == "image":
+        # an image stream is compressed pixels, not operators; describe it instead
+        sig = f'img:{key("Width")}x{key("Height")}:{key("ColorSpace")}:{key("BitsPerComponent")}'
+    else:
+        try:
+            ops = [tok.decode("latin-1") for tok, *_ in iter_operators(doc.xref_stream(xref) or b"")]
+        except Exception:
+            ops = []
+        sig = "ops:" + " ".join(ops)
+        if depth < 3 and len(ops) <= 8 and ops.count("Do") == 1:
+            for child in _child_xobjects(doc, xref):
+                sig += "|" + structure_fingerprint(doc, child, cache, depth + 1)
+
+    fp = hashlib.md5(sig.encode("utf-8", "replace")).hexdigest()[:16]
+    if cache is not None:
+        cache[(xref, depth)] = fp
+    return fp
+
+
 def group_near_duplicates(shapes: dict[str, tuple], tolerance: float = 0.02) -> dict[str, str]:
     """Map every fingerprint to a group leader, merging near-identical siblings.
 
@@ -534,8 +596,10 @@ def analyze(doc: fitz.Document, sample: int | None = None) -> dict:
     fp_names: dict[str, Counter] = defaultdict(Counter)
     fp_members: dict[str, set] = defaultdict(set)
     fp_shape: dict[str, tuple] = {}
+    fp_struct: dict[str, str] = {}
     fp_cache: dict[int, str] = {}
     shape_cache: dict[int, tuple] = {}
+    struct_cache: dict[tuple, str] = {}
     annot_pages: dict[str, int] = {}
     annots: Counter = Counter()
     text_pages = image_only_pages = 0
@@ -550,6 +614,7 @@ def analyze(doc: fitz.Document, sample: int | None = None) -> dict:
         here = set()
         for name, xref, rect in page_drawables(doc, page):
             fp = object_fingerprint(doc, xref, fp_cache)
+            fp_struct.setdefault(fp, structure_fingerprint(doc, xref, struct_cache))
             fp_shape.setdefault(fp, object_shape(doc, xref, shape_cache))
             here.add(fp)
             fp_names[fp][name] += 1
@@ -577,7 +642,14 @@ def analyze(doc: fitz.Document, sample: int | None = None) -> dict:
 
     # Fold near-identical copies of one object into a single candidate before
     # anything is counted, so coverage describes the mark and not the bytes.
-    leader = group_near_duplicates(fp_shape)
+    # Objects that draw the same thing are the same mark, whatever their bytes say.
+    leader: dict[str, str] = {}
+    first_of: dict[str, str] = {}
+    for fp, struct in fp_struct.items():
+        leader[fp] = first_of.setdefault(struct, fp)
+    # anything without a usable structure falls back to the size/box heuristic
+    leftover = {fp: sh for fp, sh in fp_shape.items() if fp not in leader}
+    leader.update(group_near_duplicates(leftover))
     for here in page_fps:
         for fp in {leader.get(fp, fp) for fp in here}:
             fp_pages[fp] += 1
