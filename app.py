@@ -18,6 +18,7 @@ import asyncio
 import base64
 import contextlib
 import math
+import os
 import shutil
 import sys
 import tempfile
@@ -591,9 +592,16 @@ def api_version():
                 changed.append(name)
         except OSError:
             pass
+    # Which build is actually answering. On Vercel the mtime check above is
+    # useless -- every file is written at deploy time -- so the commit is the
+    # only honest way to tell a stale deployment from a fresh one.
+    commit = (os.environ.get("VERCEL_GIT_COMMIT_SHA")
+              or os.environ.get("VERCEL_DEPLOYMENT_ID") or "")
     return {
         "stale": bool(changed),
         "changed": changed,
+        "commit": commit[:7],
+        "built": os.environ.get("VERCEL_GIT_COMMIT_MESSAGE", "")[:80],
         # the browser needs to know whether it may post the file to us at all
         "storage": STORAGE.kind,
         "direct_upload": STORAGE.kind != "local",
