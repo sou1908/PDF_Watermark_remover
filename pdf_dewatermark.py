@@ -553,6 +553,67 @@ def page_drawables(doc: fitz.Document, page: fitz.Page):
         yield im[7], im[0], rect
 
 
+def iter_drawables(doc: fitz.Document, page: fitz.Page, max_depth: int = 3):
+    """(container, name, xref, rect) for what a page puts on paper, nested included.
+
+    `container` is the xref of the form whose stream holds the `Do`, or None when
+    the page's own content stream does. Producers are inconsistent about this:
+    the same watermark can be drawn by the page on one page and from inside a
+    wrapper on the next, and a tool that only reads page streams silently skips
+    the second kind.
+    """
+    seen: set[int] = set()
+
+    def walk(container, xref_source, depth):
+        if depth > max_depth:
+            return
+        if container is None:
+            items = [(n, x, r) for n, x, r in page_drawables(doc, page)]
+        else:
+            items = []
+            for name, child in _child_xobject_names(doc, container):
+                items.append((name, child, None))
+        for name, xref, rect in items:
+            yield container, name, xref, rect
+            if xref in seen:
+                continue
+            seen.add(xref)
+            try:
+                if (doc.xref_get_key(xref, "Subtype") or ("", ""))[1].lstrip("/") == "Form":
+                    yield from walk(xref, xref, depth + 1)
+            except Exception:
+                continue
+
+    yield from walk(None, None, 0)
+
+
+def _child_xobject_names(doc: fitz.Document, xref: int) -> list[tuple[str, int]]:
+    """(name, xref) for the XObjects a form draws, from its own /Resources."""
+    out: list[tuple[str, int]] = []
+    try:
+        stream = doc.xref_stream(xref) or b""
+    except Exception:
+        return out
+    for m in re.finditer(rb"/([A-Za-z0-9_.#-]+)\s+Do", stream):
+        name = m.group(1).decode("latin-1")
+        try:
+            v = doc.xref_get_key(xref, f"Resources/XObject/{name}")
+            if v and v[0] == "xref":
+                out.append((name, int(v[1].split()[0])))
+        except Exception:
+            continue
+    return out
+
+
+def targets_by_container(doc, page, fingerprints: set[str], cache: dict) -> dict:
+    """{container_xref_or_None: {names to cut}} for this page, nesting included."""
+    found: dict = defaultdict(set)
+    for container, name, xref, _rect in iter_drawables(doc, page):
+        if object_fingerprint(doc, xref, cache) in fingerprints:
+            found[container].add(name)
+    return found
+
+
 def names_for_fingerprints(doc, page, fingerprints: set[str], cache: dict) -> set[str]:
     """Which resource names on this page point at the objects we mean to cut."""
     return {name for name, xref, _ in page_drawables(doc, page)
@@ -612,7 +673,7 @@ def analyze(doc: fitz.Document, sample: int | None = None) -> dict:
             tagged_pages.append(i)
 
         here = set()
-        for name, xref, rect in page_drawables(doc, page):
+        for _container, name, xref, rect in iter_drawables(doc, page):
             fp = object_fingerprint(doc, xref, fp_cache)
             fp_struct.setdefault(fp, structure_fingerprint(doc, xref, struct_cache))
             fp_shape.setdefault(fp, object_shape(doc, xref, shape_cache))
@@ -727,6 +788,7 @@ def clean_vector(
     stats = Counter()
     written_tuples: set[tuple[int, ...]] = set()
     fp_cache: dict[int, str] = {}
+    edited_forms: set[int] = set()
     targets = set(drop_fingerprints or ())
 
     # Every distinct /Contents set each stream takes part in, across the WHOLE
@@ -765,10 +827,29 @@ def clean_vector(
             stats["skipped_shared"] += 1
             continue
 
-        # resolve targets to the names this particular page uses for them
-        names = set(names_for_fingerprints(doc, page, targets, fp_cache)) if targets else set()
+        # resolve targets to the names this particular page uses for them, and to
+        # the forms that hold the draw when it is not the page doing it
+        by_container = targets_by_container(doc, page, targets, fp_cache) if targets else {}
+        names = set(by_container.get(None, set()))
         if drop_names and not targets:
             names |= set(drop_names)
+
+        # a nested draw lives in a form's stream; edit that form, once
+        for container, inner in by_container.items():
+            if container is None or container in edited_forms or not inner:
+                continue
+            try:
+                raw = doc.xref_stream(container) or b""
+            except Exception:
+                continue
+            trimmed, cut = strip_xobject_draws(raw, inner)
+            if trimmed != raw:
+                doc.update_stream(container, trimmed)
+                edited_forms.add(container)
+                stats["nested_draws"] += cut
+                stats["pages_changed"] += 1
+                if verbose:
+                    print(f"  page {i + 1}: form {container} {len(raw)} -> {len(trimmed)} bytes")
 
         new = data
         if strip_tagged:
