@@ -495,6 +495,9 @@ def build_candidates(path: Path, report: dict) -> list[dict]:
                 "kind": "xobject",
                 "name": name,
                 "fingerprint": fp,
+                # every near-identical copy of this object, so removal reaches
+                # the pages whose copy differs by a few bytes
+                "members": meta.get("members") or [fp],
                 # say what it actually is; "Form object" on an image is just wrong
                 "title": ("Image" if (meta.get("subtype") or "").lower() == "image"
                           else "Form object") + f" /{name}",
@@ -554,8 +557,8 @@ def selection(ids: list[str], candidates: list[dict]) -> dict:
     return {
         "tagged": any(c["kind"] == "tagged" for c in chosen),
         "annots": any(c["kind"] == "annots" for c in chosen),
-        "drop": [c["fingerprint"] for c in chosen
-                 if c["kind"] == "xobject" and c.get("fingerprint")],
+        "drop": [fp for c in chosen if c["kind"] == "xobject"
+                 for fp in (c.get("members") or ([c["fingerprint"]] if c.get("fingerprint") else []))],
         "text": [{"colour": c["colour"], "rotation": c["rotation"]}
                  for c in chosen if c["kind"] == "text"],
     }
@@ -815,6 +818,20 @@ def api_pick(req: PickReq):
     # page_drawables() already filters out images reached through a form -- their
     # Do lives in the form's stream, not this page's, so removal would find nothing
     fp_cache: dict[int, str] = {}
+    # what the click lands on may be one copy of a mark repeated per page, so
+    # resolve its near-identical siblings the same way analyze() does
+    shape_cache: dict[int, tuple] = {}
+    all_shapes: dict[str, tuple] = {}
+    for idx in range(doc.page_count):
+        for _n, xr, _r in pw.page_drawables(doc, doc[idx]):
+            all_shapes.setdefault(pw.object_fingerprint(doc, xr, fp_cache),
+                                  pw.object_shape(doc, xr, shape_cache))
+    leader = pw.group_near_duplicates(all_shapes)
+    siblings: dict[str, set] = {}
+    for f, head in leader.items():
+        siblings.setdefault(head, set()).add(f)
+    siblings = {f: siblings.get(leader.get(f, f), {f}) for f in all_shapes}
+
     for name, xref, rect in pw.page_drawables(doc, page):
         if rect is None:
             try:
@@ -828,6 +845,7 @@ def api_pick(req: PickReq):
             continue
         found.append({
             "id": f"xobject:{fp}", "kind": "xobject", "name": name, "fingerprint": fp,
+            "members": sorted(siblings.get(fp, {fp})),
             "title": f"Object /{name}", "object": f"xref {xref}",
             "confidence": "picked", "signal": "You pointed at it",
             "note": "Every page that draws this same object will lose it.",

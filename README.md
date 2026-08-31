@@ -528,6 +528,14 @@ an error worth printing.
 | Pages sharing part of a content stream | Rewriting one would blank a stream another page still needs | Those pages are skipped and counted as `skipped_shared`, never silently corrupted |
 | Linearised or signed PDF | Rewriting content streams invalidates the signature | Expected — a signed file cannot be edited and stay valid |
 
+**Near-identical copies are folded into one candidate.** Some producers emit a fresh copy of the
+same overlay on every page — Chrome's print-to-PDF does — and the copies differ by a handful of bytes
+out of a megabyte. Byte-identical matching then sees 23 unrelated objects where a reader sees one
+watermark repeated 23 times, and removing the one you picked cleans a single page. Objects are merged
+when they are the same kind, at the same size on the page, with stream lengths within 2% of each
+other. That last test is what keeps two genuinely different full-page overlays apart: same kind and
+same box is common, landing within 2% on length as well is not.
+
 **Objects are matched by identity, not by name.** A resource name like `/Fm0` is
 page-local: in the validation file it resolves to 814 different objects and
 `/Im0` to 332, one per page. Cutting by name alone would delete whatever that

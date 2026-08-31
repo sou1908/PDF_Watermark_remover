@@ -416,6 +416,53 @@ def object_fingerprint(doc: fitz.Document, xref: int, cache: dict | None = None)
     return fp
 
 
+def object_shape(doc: fitz.Document, xref: int, cache: dict | None = None) -> tuple:
+    """What an object *is*, ignoring the exact bytes: kind, size on the page, and
+    stream length. Two objects with the same shape are candidates for being the
+    same recurring element even when their bytes differ."""
+    if cache is not None and xref in cache:
+        return cache[xref]
+    def key(name: str) -> str:
+        try:
+            v = doc.xref_get_key(xref, name)
+            return str(v[1]) if v and v[0] != "null" else ""
+        except Exception:
+            return ""
+    subtype = key("Subtype").lstrip("/")
+    geometry = key("BBox") or f'{key("Width")}x{key("Height")}:{key("ColorSpace")}'
+    shape = (subtype, geometry, _stream_len(doc, xref))
+    if cache is not None:
+        cache[xref] = shape
+    return shape
+
+
+def group_near_duplicates(shapes: dict[str, tuple], tolerance: float = 0.02) -> dict[str, str]:
+    """Map every fingerprint to a group leader, merging near-identical siblings.
+
+    Some producers emit a fresh copy of the same overlay on every page --
+    Chrome's print-to-PDF does -- and the copies differ by a handful of bytes out
+    of a megabyte. Byte-identical matching sees 23 unrelated objects where a
+    reader sees one watermark repeated 23 times, so picking one cleans one page.
+
+    Objects merge only when they are the same kind, at the same size on the page,
+    with stream lengths within `tolerance`. That last test is what keeps two
+    genuinely different full-page overlays apart: same kind and same box is
+    common, but landing within 2% on length as well is not.
+    """
+    leader: dict[str, str] = {}
+    buckets: dict[tuple, list[tuple[int, str]]] = defaultdict(list)
+    for fp, (subtype, geometry, size) in shapes.items():
+        buckets[(subtype, geometry)].append((size, fp))
+    for members in buckets.values():
+        members.sort()
+        head_size, head_fp = members[0]
+        for size, fp in members:
+            if head_size and abs(size - head_size) / max(head_size, 1) > tolerance:
+                head_size, head_fp = size, fp     # far enough away: start a new group
+            leader[fp] = head_fp
+    return leader
+
+
 def page_drawables(doc: fitz.Document, page: fitz.Page):
     """(name, xref, rect) for everything this page draws directly: forms and images.
 
@@ -485,11 +532,15 @@ def analyze(doc: fitz.Document, sample: int | None = None) -> dict:
     fp_meta: dict[str, dict] = {}
     fp_rects: dict[str, Counter] = defaultdict(Counter)
     fp_names: dict[str, Counter] = defaultdict(Counter)
+    fp_members: dict[str, set] = defaultdict(set)
+    fp_shape: dict[str, tuple] = {}
     fp_cache: dict[int, str] = {}
+    shape_cache: dict[int, tuple] = {}
     annot_pages: dict[str, int] = {}
     annots: Counter = Counter()
     text_pages = image_only_pages = 0
 
+    page_fps: list[set] = []
     for i in pages:
         page = doc[i]
         _, data = _page_content(doc, page)
@@ -499,6 +550,7 @@ def analyze(doc: fitz.Document, sample: int | None = None) -> dict:
         here = set()
         for name, xref, rect in page_drawables(doc, page):
             fp = object_fingerprint(doc, xref, fp_cache)
+            fp_shape.setdefault(fp, object_shape(doc, xref, shape_cache))
             here.add(fp)
             fp_names[fp][name] += 1
             if fp not in fp_meta:
@@ -511,8 +563,7 @@ def analyze(doc: fitz.Document, sample: int | None = None) -> dict:
             if rect is not None:
                 fp_rects[fp][tuple(round(v) for v in rect)] += 1
 
-        for fp in here:
-            fp_pages[fp] += 1
+        page_fps.append(here)
 
         for a in page.annots() or []:
             kind = a.type[1]
@@ -524,6 +575,20 @@ def analyze(doc: fitz.Document, sample: int | None = None) -> dict:
         if not has_text and page.get_images():
             image_only_pages += 1
 
+    # Fold near-identical copies of one object into a single candidate before
+    # anything is counted, so coverage describes the mark and not the bytes.
+    leader = group_near_duplicates(fp_shape)
+    for here in page_fps:
+        for fp in {leader.get(fp, fp) for fp in here}:
+            fp_pages[fp] += 1
+    for fp in list(fp_shape):
+        head = leader.get(fp, fp)
+        fp_members[head].add(fp)
+        if head != fp:
+            fp_names[head].update(fp_names.get(fp, Counter()))
+            fp_rects[head].update(fp_rects.get(fp, Counter()))
+            fp_meta.setdefault(head, fp_meta[fp])
+
     scanned = image_only_pages > len(pages) * 0.5
     return {
         "page_count": total,
@@ -533,6 +598,8 @@ def analyze(doc: fitz.Document, sample: int | None = None) -> dict:
             fp: {
                 **fp_meta[fp],
                 "name": fp_names[fp].most_common(1)[0][0] if fp_names[fp] else "?",
+                "members": sorted(fp_members.get(fp, {fp})),
+                "copies": len(fp_members.get(fp, {fp})),
                 "aliases": sorted(fp_names[fp]),
                 "pages": fp_pages[fp],
                 "coverage": fp_pages[fp] / len(pages),
